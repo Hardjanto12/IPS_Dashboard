@@ -27,19 +27,29 @@ async function loadData() {
         
         document.getElementById('task-id-badge').textContent = task.task_id;
         
+        const cleanField = (v) => (!v || v === '-') ? '' : v;
+
         // Populate Form
-        document.getElementById('inp-container-no').value = manifest.container_no || '-';
-        document.getElementById('inp-front-vehicle').value = manifest.vehicle_serial || '-';
-        document.getElementById('inp-rear-vehicle').value = manifest.rear_vehicle_no || '-';
-        document.getElementById('inp-driver').value = manifest.driver_name || '-';
-        document.getElementById('inp-country').value = manifest.country_of_origin || '-';
+        document.getElementById('inp-container-no').value = cleanField(manifest.container_no);
+        document.getElementById('inp-front-vehicle').value = cleanField(manifest.vehicle_serial);
+        document.getElementById('inp-rear-vehicle').value = cleanField(manifest.rear_vehicle_no);
+        document.getElementById('inp-driver').value = cleanField(manifest.driver_name);
+        document.getElementById('inp-country').value = cleanField(manifest.country_of_origin);
         
         document.getElementById('inp-enter-time').value = ips.vehicle_enter_time || formatTime(task.create_time);
         document.getElementById('inp-scan-time').value = ips.scan_time ? ips.scan_time.replace(/\.\d+/, '') : '-';
         document.getElementById('inp-exit-time').value = manifest.exit_time || '-';
         
-        document.getElementById('inp-weight').value = manifest.container_weight || '-';
-        document.getElementById('inp-remark').value = manifest.remark || '-';
+        document.getElementById('inp-weight').value = cleanField(manifest.container_weight);
+        document.getElementById('inp-remark').value = cleanField(manifest.remark);
+
+        if (ips.contents) {
+            document.getElementById('inp-contents').value = ips.contents;
+        }
+        if (ips.conclusion === 'With Suspect' || ips.conclusion === 'Manual Control') {
+            const suspectRadio = document.querySelector('input[name="conclusion"][value="With Suspect"]');
+            if (suspectRadio) suspectRadio.checked = true;
+        }
         
         // Populate Gallery
         const carousel = document.getElementById('carousel-container');
@@ -149,16 +159,20 @@ async function submitInspection() {
     const originalText = btn.innerHTML;
     
     // Gather data
+    const conclusionEl = document.querySelector('input[name="conclusion"]:checked');
     const payload = {
-        container_no: document.getElementById('inp-container-no').value,
-        front_vehicle: document.getElementById('inp-front-vehicle').value,
-        rear_vehicle: document.getElementById('inp-rear-vehicle').value,
-        driver: document.getElementById('inp-driver').value,
-        weight: document.getElementById('inp-weight').value,
-        country: document.getElementById('inp-country').value,
-        remark: document.getElementById('inp-remark').value,
-        conclusion: document.querySelector('input[name="conclusion"]:checked').value,
-        contents: document.getElementById('inp-contents').value
+        container_no: document.getElementById('inp-container-no').value.trim(),
+        front_vehicle: document.getElementById('inp-front-vehicle').value.trim(),
+        rear_vehicle: document.getElementById('inp-rear-vehicle').value.trim(),
+        driver: document.getElementById('inp-driver').value.trim(),
+        weight: document.getElementById('inp-weight').value.trim(),
+        country: document.getElementById('inp-country').value.trim(),
+        remark: document.getElementById('inp-remark').value.trim(),
+        conclusion: conclusionEl ? conclusionEl.value : 'No Suspect',
+        contents: document.getElementById('inp-contents').value.trim(),
+        scan_time: document.getElementById('inp-scan-time').value.trim(),
+        enter_time: document.getElementById('inp-enter-time').value.trim(),
+        exit_time: document.getElementById('inp-exit-time').value.trim()
     };
     
     if (!payload.container_no) {
@@ -166,10 +180,14 @@ async function submitInspection() {
         document.getElementById('inp-container-no').focus();
         return;
     }
+
+    const conclusionLabel = payload.conclusion === 'With Suspect'
+        ? 'Manual Control (With Suspect)'
+        : 'Pass (No Suspect)';
     
     const result = await Swal.fire({
         title: 'Konfirmasi Submit',
-        text: `Anda akan menyimpan perubahan dan men-submit task ini dengan status "${payload.conclusion}". Lanjutkan?`,
+        text: `Anda akan menyimpan perubahan dan men-submit task ini dengan status "${conclusionLabel}". Lanjutkan?`,
         icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#2563EB',

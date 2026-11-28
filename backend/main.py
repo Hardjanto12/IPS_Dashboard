@@ -7,6 +7,7 @@ import datetime
 import urllib3
 import html
 import hashlib
+import xml.etree.ElementTree as ET
 import threading
 import asyncio
 import pymssql
@@ -491,10 +492,67 @@ def extract_xml_value(xml_str, tag_name):
         return val
     return None
 
+def _format_unix_timestamp(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(int(val.strip())).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError, OSError):
+        return None
+
+def _clean_field(val: Optional[str]) -> str:
+    if not val:
+        return ""
+    cleaned = val.strip()
+    return "" if cleaned == "-" else cleaned
+
+def _set_xml_path(root: ET.Element, path: str, value: str) -> None:
+    node = root
+    for part in path.split("/"):
+        child = node.find(part)
+        if child is None:
+            child = ET.SubElement(node, part)
+        node = child
+    node.text = value
+
+def _update_inputinfo_xml(siinfo_un: str, data: "InspectionData") -> str:
+    """Update <inputinfo> tags in Siinfo to match official Nuctech IPS64 (display.xslt / ips.js)."""
+    match = re.search(r'<inputinfo\b[^>]*>.*?</inputinfo>', siinfo_un, re.IGNORECASE | re.DOTALL)
+    if not match:
+        return siinfo_un
+
+    raw_block = match.group(0)
+    try:
+        root = ET.fromstring(raw_block)
+    except ET.ParseError:
+        sanitized = re.sub(r'&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)', '&amp;', raw_block)
+        root = ET.fromstring(sanitized)
+
+    _set_xml_path(root, "general/container/container_no", _clean_field(data.container_no))
+    _set_xml_path(root, "general/reason", _clean_field(data.country))
+    _set_xml_path(root, "document/control/tax_number", _clean_field(data.front_vehicle))
+    _set_xml_path(root, "document/control/fyco_present", _clean_field(data.rear_vehicle))
+    _set_xml_path(root, "document/control/customer_name", _clean_field(data.driver))
+    _set_xml_path(root, "document/control/number_of_colli", _clean_field(data.weight))
+    _set_xml_path(root, "document/control/descripion_of_goods", _clean_field(data.remark))
+
+    scan_time = _clean_field(data.scan_time)
+    enter_time = _clean_field(data.enter_time)
+    exit_time = _clean_field(data.exit_time)
+    if scan_time:
+        _set_xml_path(root, "planning/name_company", scan_time)
+    if enter_time:
+        _set_xml_path(root, "planning/appointment_date", enter_time)
+    if exit_time:
+        _set_xml_path(root, "planning/appointment_time", exit_time)
+
+    updated_block = ET.tostring(root, encoding="unicode")
+    return siinfo_un[:match.start()] + updated_block + siinfo_un[match.end():]
+
 def fetch_ips_realtime_data(container_picno):
     ips_data = {
         "scan_time": "-", "operator_id": "-", "conclusion": "-", "submit_time": "-",
-        "scan_direction": "-", "energy_mode": "-", "images": []
+        "scan_direction": "-", "energy_mode": "-", "images": [], "contents": ""
     }
     manifest_data = {
         "container_no": "-", "container_type": "-", "container_weight": "-",
@@ -539,65 +597,80 @@ def fetch_ips_realtime_data(container_picno):
     full_xml = html.unescape(full_xml_encoded) if full_xml_encoded else ""
     
     if full_xml:
-        # === Parse Manifest from <inputinfo> block ===
-        # Nuctech uses non-standard XML tags for manifest data:
-        #   <container_no>       -> Container Number
-        #   <tax_number>         -> Front Vehicle NO (plate)
-        #   <fyco_present>       -> Rear Vehicle NO (plate)
-        #   <number_of_colli>    -> Loadometer Weight
-        #   <name_official>      -> Driver's Name
-        #   <appointment_date>   -> Vehicle Exit Time (approx)
-        
+        # Field mapping matches official Nuctech IPS64 (display.xslt & css/ips.js)
         c_no = extract_xml_value(full_xml, "container_no")
         if c_no: manifest_data["container_no"] = c_no
         
-        # Front Vehicle = <tax_number>, fallback to <g_v_no>
         front_v = extract_xml_value(full_xml, "tax_number") or extract_xml_value(full_xml, "g_v_no")
         if front_v: manifest_data["vehicle_serial"] = front_v
         
-        # Rear Vehicle = <fyco_present>
         rear_v = extract_xml_value(full_xml, "fyco_present")
         if rear_v: manifest_data["rear_vehicle_no"] = rear_v
         
-        # Loadometer Weight = <number_of_colli>
         weight = extract_xml_value(full_xml, "number_of_colli")
         if weight: manifest_data["container_weight"] = weight
         
-        # Driver's Name = <name_official>
-        driver = extract_xml_value(full_xml, "name_official")
+        driver = extract_xml_value(full_xml, "customer_name")
         if driver: manifest_data["driver_name"] = driver
         
-        # Country of Origin = <office> (customs office code)
-        country = extract_xml_value(full_xml, "office")
+        country = extract_xml_value(full_xml, "reason")
         if country: manifest_data["country_of_origin"] = country
         
-        # Vehicle Exit Time = <appointment_date> in <planning>
-        exit_time = extract_xml_value(full_xml, "appointment_date")
-        if exit_time: manifest_data["exit_time"] = exit_time
-        
-        # Remark / Goods Description
-        remark = extract_xml_value(full_xml, "consignee") or extract_xml_value(full_xml, "name_vessel")
+        remark = extract_xml_value(full_xml, "descripion_of_goods")
         if remark: manifest_data["remark"] = remark
+
+        c_type = extract_xml_value(full_xml, "article_no")
+        if c_type: manifest_data["container_type"] = c_type
+
+        v_type = extract_xml_value(full_xml, "kind_of_transport")
+        if v_type: manifest_data["vehicle_type"] = v_type
         
-        # === Parse Image & Scan Info ===
+        imgtype_raw = extract_xml_value(full_xml, "IMGTYPE")
+        imgtype_xml = html.unescape(imgtype_raw) if imgtype_raw else full_xml
+
         scan_time = extract_xml_value(full_xml, "SCANTIME")
         if scan_time: ips_data["scan_time"] = scan_time
         
-        dir_match = extract_xml_value(full_xml, "ScanDirection")
+        dir_match = extract_xml_value(imgtype_xml, "ScanDirection")
         if dir_match: ips_data["scan_direction"] = "Forward" if dir_match == "1" else "Backward"
         
-        energy_match = extract_xml_value(full_xml, "EnergyMode")
+        energy_match = extract_xml_value(imgtype_xml, "EnergyMode")
         if energy_match: ips_data["energy_mode"] = energy_match
         
-        # Vehicle Enter Time (unix timestamp in XML)
-        veh_enter = extract_xml_value(full_xml, "Time_Veh_Enter")
-        if veh_enter:
-            try:
-                ips_data["vehicle_enter_time"] = datetime.datetime.fromtimestamp(int(veh_enter)).strftime("%Y-%m-%d %H:%M:%S")
-            except: pass
+        # Enter/Exit times match official ips.js (Time_ScanStart -> Enter, Time_Scan_Stop -> Exit)
+        enter_ts = (
+            _format_unix_timestamp(extract_xml_value(imgtype_xml, "Time_ScanStart"))
+            or _format_unix_timestamp(extract_xml_value(imgtype_xml, "Time_Veh_Enter"))
+            or extract_xml_value(full_xml, "appointment_date")
+        )
+        if enter_ts:
+            ips_data["vehicle_enter_time"] = enter_ts
+
+        exit_ts = (
+            extract_xml_value(full_xml, "appointment_time")
+            or _format_unix_timestamp(extract_xml_value(imgtype_xml, "Time_Scan_Stop"))
+        )
+        if exit_ts:
+            manifest_data["exit_time"] = exit_ts
+
+        concl_match = re.search(r'<IDR_CONCLUSION>(.*?)</IDR_CONCLUSION>', full_xml, re.IGNORECASE | re.DOTALL)
+        if concl_match:
+            concl_xml = concl_match.group(1)
+            op_id = extract_xml_value(concl_xml, "OPERATORID")
+            concl_type = extract_xml_value(concl_xml, "TYPE")
+            op_time = extract_xml_value(concl_xml, "OPERATIONTIME")
+            nested_content = re.search(r'<CONTENT>\s*<CONTENT>(.*?)</CONTENT>\s*</CONTENT>', concl_xml, re.IGNORECASE | re.DOTALL)
+            if nested_content:
+                concl_content = nested_content.group(1).strip()
+            else:
+                concl_content = extract_xml_value(concl_xml, "CONTENT")
+            if op_id: ips_data["operator_id"] = op_id
+            if concl_type: ips_data["conclusion"] = concl_type
+            if op_time: ips_data["submit_time"] = op_time
+            if concl_content: ips_data["contents"] = concl_content
         
         # Find all images
-        img_matches = re.findall(r'<img>(.*?)</img>', full_xml)
+        img_matches = re.findall(r'<img>(.*?)</img>', imgtype_xml)
         ips_data["images"] = [img.strip() for img in img_matches if img.strip().endswith('.jpg')]
         
         ccr_matches = re.findall(r'<SCANIMG>.*?<TYPE>CCR</TYPE>.*?<PATH>(.*?)</PATH>.*?</SCANIMG>', full_xml, re.IGNORECASE | re.DOTALL)
@@ -885,14 +958,17 @@ import json
 
 class InspectionData(BaseModel):
     container_no: str
-    front_vehicle: str
-    rear_vehicle: str
-    driver: str
-    weight: str
-    country: str
-    remark: str
-    conclusion: str
-    contents: str
+    front_vehicle: str = ""
+    rear_vehicle: str = ""
+    driver: str = ""
+    weight: str = ""
+    country: str = ""
+    remark: str = ""
+    conclusion: str = "No Suspect"
+    contents: str = ""
+    scan_time: Optional[str] = ""
+    enter_time: Optional[str] = ""
+    exit_time: Optional[str] = ""
 
 @app.post("/api/tasks/{obj_id}/update_and_submit")
 def update_and_submit_task(obj_id: int, data: InspectionData):
@@ -960,19 +1036,9 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
         baseline_fp = fingerprint_text(siinfo_content)
         steps["get_siinfo"] = "ok"
 
-        # Update container_no and g_v_no on the copied Siinfo XML
+        # Update all editable manifest fields and planning times to match official IPS64
         siinfo_un = html.unescape(siinfo_content)
-
-        escaped_container_no = html.escape(data.container_no)
-        safe_container_no = escaped_container_no.replace('\\', '\\\\')
-        siinfo_un = re.sub(r'<container_no>.*?</container_no>', f'<container_no>{safe_container_no}</container_no>', siinfo_un, count=1)
-
-        escaped_front_vehicle = html.escape(data.front_vehicle)
-        safe_front_vehicle = escaped_front_vehicle.replace('\\', '\\\\')
-        if '<g_v_no>' in siinfo_un:
-            siinfo_un = re.sub(r'<g_v_no>.*?</g_v_no>', f'<g_v_no>{safe_front_vehicle}</g_v_no>', siinfo_un, count=1)
-        else:
-            siinfo_un = siinfo_un.replace('</container>', f'<g_v_no>{escaped_front_vehicle}</g_v_no></container>')
+        siinfo_un = _update_inputinfo_xml(siinfo_un, data)
 
         def encode_typevalue(match):
             inner = match.group(1)
@@ -1003,7 +1069,15 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
             raise HTTPException(status_code=502, detail="SetSiinfo gagal di IDR. Data TIDAK disimpan.")
         steps["set_siinfo"] = "ok"
 
-        conclusion = data.conclusion if data.conclusion else "No Suspect"
+        # Sync container_no cache after SetSiinfo succeeds
+        cached_existing = get_cached_container_no(obj_id)
+        cached_thumb = cached_existing["thumbnail_path"] if cached_existing else None
+        cleaned_cno = _clean_field(data.container_no)
+        if cleaned_cno:
+            set_cached_container_no(obj_id, cleaned_cno, cached_thumb)
+
+        raw_conclusion = (data.conclusion or "No Suspect").strip()
+        conclusion = "With Suspect" if raw_conclusion.lower() == "manual control" else raw_conclusion
         conclusion_escaped = html.escape(conclusion)
 
         req_prop1 = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1020,7 +1094,7 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
         contents_escaped = html.escape(data.contents) if data.contents else ""
         req_commit = f"""<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:Idr="urn:NuctechIdrService">
-<SOAP-ENV:Body><Idr:CommitConclusion><wstrCheckUnitId>{check_unit_id}</wstrCheckUnitId><conclusioninfo><m-strID></m-strID><m-strCHECKUNITID>{container_picno}</m-strCHECKUNITID><m-strOPERATORID>Ips1</m-strOPERATORID><m-strAPPID>check</m-strAPPID><m-strTYPE>{conclusion_escaped}</m-strTYPE><m-strCONTENT>&lt;CONTENT&gt;{contents_escaped}&lt;/CONTENT&gt;</m-strCONTENT><m-strOPERATIONTIME>{now_str}</m-strOPERATIONTIME></conclusioninfo></Idr:CommitConclusion></SOAP-ENV:Body></SOAP-ENV:Envelope>"""
+<SOAP-ENV:Body><Idr:CommitConclusion><wstrCheckUnitId>{check_unit_id}</wstrCheckUnitId><conclusioninfo><m-strID></m-strID><m-strCHECKUNITID>{container_picno}</m-strCHECKUNITID><m-strOPERATORID>Ips1</m-strOPERATORID><m-strAPPID>check</m-strAPPID><m-strTYPE>{conclusion_escaped}</m-strTYPE><m-strCONTENT>&lt;CONTENT&gt;&lt;CONTENT&gt;{contents_escaped}&lt;/CONTENT&gt;&lt;/CONTENT&gt;</m-strCONTENT><m-strOPERATIONTIME>{now_str}</m-strOPERATIONTIME></conclusioninfo></Idr:CommitConclusion></SOAP-ENV:Body></SOAP-ENV:Envelope>"""
         res_commit = send_soap(IDR_API_URL, req_commit)
         if soap_has_fault(res_commit):
             raise HTTPException(status_code=502, detail="IDR CommitConclusion gagal. SetSiinfo sudah tersimpan.")
