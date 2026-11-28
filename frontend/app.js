@@ -54,26 +54,134 @@ function getStateClass(state) {
 
 // Health Check Function
 async function checkHealth() {
+    const healthIndicator = document.getElementById('health-indicator');
+    const healthText = document.getElementById('health-status-text');
     try {
         const response = await fetch(HEALTH_URL);
         const data = await response.json();
-        const healthIndicator = document.getElementById('health-indicator');
-        if (healthIndicator) {
-            if (data.overall === 'healthy') {
-                healthIndicator.style.backgroundColor = '#10B981';
+        if (data.overall === 'healthy') {
+            if (healthIndicator) {
+                healthIndicator.style.backgroundColor = 'var(--accent-green)';
                 healthIndicator.title = 'System Healthy';
-            } else {
-                healthIndicator.style.backgroundColor = '#F59E0B';
-                healthIndicator.title = `System Degraded: ${JSON.stringify(data)}`;
             }
+            if (healthText) healthText.textContent = 'Healthy';
+        } else {
+            if (healthIndicator) {
+                healthIndicator.style.backgroundColor = 'var(--accent-orange)';
+                healthIndicator.title = 'System Degraded';
+            }
+            if (healthText) healthText.textContent = 'Degraded';
         }
     } catch (error) {
-        const healthIndicator = document.getElementById('health-indicator');
         if (healthIndicator) {
-            healthIndicator.style.backgroundColor = '#EF4444';
+            healthIndicator.style.backgroundColor = '#dc2626';
             healthIndicator.title = 'Backend Unreachable';
         }
+        if (healthText) healthText.textContent = 'Offline';
     }
+}
+
+function createThumbnailButton(iconUrl, fullUrl, altText) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'thumb-btn';
+    btn.setAttribute('aria-label', `Open full X-ray image for ${altText}`);
+    btn.addEventListener('click', () => {
+        if (fullUrl) window.open(fullUrl, '_blank', 'noopener');
+    });
+
+    const img = document.createElement('img');
+    img.src = iconUrl;
+    img.alt = altText;
+    img.width = 60;
+    img.height = 30;
+    img.className = 'thumb-img';
+    img.addEventListener('error', () => {
+        btn.style.display = 'none';
+        const dash = btn.nextElementSibling;
+        if (dash && dash.classList.contains('fallback-dash')) {
+            dash.style.display = 'inline';
+        }
+    });
+
+    btn.appendChild(img);
+    return btn;
+}
+
+function populateThumbnailCell(cell, task) {
+    cell.textContent = '';
+    if (!window.showThumbnails) {
+        const span = document.createElement('span');
+        span.className = 'fallback-dash thumb-disabled-label';
+        span.textContent = 'Disabled';
+        cell.appendChild(span);
+        return;
+    }
+
+    if (task.thumbnail_path && task.thumbnail_path !== 'NOT_FOUND') {
+        const fixedPath = task.thumbnail_path.replace('_gray.jpg', '_icon.jpg');
+        const fullUrl = fixedPath.replace('_icon.jpg', '.jpg');
+        const altText = task.task_id || `Task ${task.id}`;
+        cell.appendChild(createThumbnailButton(fixedPath, fullUrl, altText));
+
+        const dash = document.createElement('span');
+        dash.className = 'fallback-dash';
+        dash.style.display = 'none';
+        dash.textContent = '-';
+        cell.appendChild(dash);
+        return;
+    }
+
+    if (task.model === 'container' && task.task_id && task.task_id.length === 21) {
+        const tId = task.task_id;
+        const scannerId = tId.substring(0, 9);
+        const year = tId.substring(9, 13);
+        const md = tId.substring(13, 17);
+        const seq = parseInt(tId.substring(17), 10);
+
+        const dash = document.createElement('span');
+        dash.className = 'fallback-dash';
+        dash.textContent = '-';
+
+        if (!Number.isNaN(seq)) {
+            for (let offset = 0; offset <= 15; offset++) {
+                const folderSeq = String(seq + offset).padStart(4, '0');
+                const imgUrlIcon = `${GLOBAL_CONFIG.mdst_base_url}/${scannerId}/${year}/${md}/${folderSeq}/${tId}_icon.jpg`;
+                const fullImgUrl = `${GLOBAL_CONFIG.mdst_base_url}/${scannerId}/${year}/${md}/${folderSeq}/${tId}.jpg`;
+
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'thumb-btn';
+                btn.style.display = 'none';
+                btn.setAttribute('aria-label', `Open full X-ray image for ${tId}`);
+                btn.addEventListener('click', () => window.open(fullImgUrl, '_blank', 'noopener'));
+
+                const img = document.createElement('img');
+                img.src = imgUrlIcon;
+                img.alt = tId;
+                img.width = 60;
+                img.height = 30;
+                img.className = 'thumb-img';
+                img.addEventListener('load', () => {
+                    btn.style.display = 'inline-flex';
+                    Array.from(cell.children).forEach(child => {
+                        if (child !== btn) child.style.display = 'none';
+                    });
+                });
+                img.addEventListener('error', () => btn.remove());
+
+                btn.appendChild(img);
+                cell.appendChild(btn);
+            }
+        }
+        cell.appendChild(dash);
+        return;
+    }
+
+    const dash = document.createElement('span');
+    dash.className = 'fallback-dash';
+    dash.textContent = '-';
+    cell.appendChild(dash);
 }
 
 let isFetching = false;
@@ -85,9 +193,9 @@ async function fetchTasks() {
         refreshBtn.innerHTML = '<div class="spinner" style="width: 14px; height: 14px; border-width: 2px; margin:0;"></div> Refreshing...';
         
         // Show loading state in table
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding: 3rem;">
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding: 3rem;">
             <div class="spinner" style="width: 32px; height: 32px; border-width: 3px; margin: 0 auto 1rem;"></div>
-            <div style="color: var(--text-muted); font-size: 0.9rem;">Memuat data dari server...</div>
+            <div style="color: var(--ink-muted); font-size: 0.9rem;">Memuat daftar task dari server BPM...</div>
         </td></tr>`;
         
         const limitValue = limitFilter.value;
@@ -98,13 +206,13 @@ async function fetchTasks() {
         const data = await response.json();
         
         if (data.error) {
-            tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #ff3366;">Error: ${data.error}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color: var(--accent-orange); padding: 2rem;">Gagal memuat task: ${data.error}. Klik Refresh untuk mencoba lagi.</td></tr>`;
             return;
         }
 
         const tasks = data.tasks;
         if (tasks.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #9ba1a6;">Tidak ada task ditemukan di database.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color: var(--ink-muted); padding: 2rem;">Belum ada task dengan status check.ready di database. Tunggu hasil scan baru atau klik Refresh.</td></tr>`;
             return;
         }
         
@@ -123,48 +231,28 @@ async function fetchTasks() {
             const tr = document.createElement('tr');
             const result = task.properties?.result;
             const showNo = task.container_no && task.container_no !== '-' ? task.container_no : '...';
-            const colorStyle = showNo === '...' ? 'color: var(--text-muted);' : '';
-            let thumbHtml = '<span class="fallback-dash">-</span>';
-            if (!window.showThumbnails) {
-                thumbHtml = '<span class="fallback-dash" style="font-size: 12px; background: var(--canvas-soft); padding: 4px 8px; border-radius: 4px; color: var(--ink-faint);">Disabled</span>';
-            } else 
-            if (task.thumbnail_path && task.thumbnail_path !== "NOT_FOUND") {
-                const fixedPath = task.thumbnail_path.replace('_gray.jpg', '_icon.jpg');
-                thumbHtml = `<img src="${fixedPath}" style="height: 30px; border-radius: 4px; cursor: pointer; background: #2a2a2a; object-fit: cover; width: 60px;" onclick="window.open('${fixedPath.replace('_icon.jpg', '.jpg')}', '_blank')" onerror="this.style.display='none'; this.nextElementSibling ? this.nextElementSibling.style.display='inline' : null"><span class="fallback-dash" style="display:none">-</span>`;
-                const tId = task.task_id;
-                const scannerId = tId.substring(0, 9);
-                const year = tId.substring(9, 13);
-                const md = tId.substring(13, 17);
-                const seq = parseInt(tId.substring(17), 10);
-                
-                let imgTags = '';
-                for (let offset = 0; offset <= 15; offset++) {
-                    const folderSeq = String(seq + offset).padStart(4, '0');
-
-                    const imgUrlIcon = `${GLOBAL_CONFIG.mdst_base_url}/${scannerId}/${year}/${md}/${folderSeq}/${tId}_icon.jpg`;
-                    const fullImgUrl = `${GLOBAL_CONFIG.mdst_base_url}/${scannerId}/${year}/${md}/${folderSeq}/${tId}.jpg`;
-                    imgTags += `<img src="${imgUrlIcon}" data-full="${fullImgUrl}" style="height: 30px; border-radius: 2px; cursor: pointer; background: #2a2a2a; object-fit: cover; width: 60px; display: none;" onload="this.style.display='inline'; Array.from(this.parentElement.children).forEach(c => { if(c !== this && (c.tagName === 'IMG' || c.className === 'fallback-dash')) c.style.display='none'; });" onclick="window.open(this.getAttribute('data-full'), '_blank')" onerror="this.remove();">`;
-
-                }
-                thumbHtml = imgTags + '<span class="fallback-dash">-</span>';
-            }
+            const colorStyle = showNo === '...' ? 'color: var(--ink-muted);' : '';
             
             tr.innerHTML = `
-                <td><input type="checkbox" class="task-checkbox" data-id="${task.id}" ${result === 'succeed' ? 'disabled' : ''}></td>
+                <td><input type="checkbox" class="task-checkbox" data-id="${task.id}" aria-label="Select task ${task.task_id || task.id}" ${result === 'succeed' ? 'disabled' : ''}></td>
                 <td>${index + 1}</td>
-                <td id="thumb-cell-${task.id}" style="text-align: center;">${thumbHtml}</td>
+                <td id="thumb-cell-${task.id}" style="text-align: center;"></td>
                 <td><span class="uuid-cell">${task.task_id}</span></td>
                 <td id="container-cell-${task.id}" style="${colorStyle}">${showNo}</td>
                 <td style="text-transform: capitalize;">${task.model || '-'}</td>
                 <td><span class="state-badge ${getStateClass(task.state)}">${task.state || 'UNKNOWN'}</span></td>
-                <td style="color: #9ba1a6; font-size: 0.85rem;">${formatTime(task.create_time)}</td>
+                <td style="color: var(--ink-muted); font-size: 0.85rem;">${formatTime(task.create_time)}</td>
                 <td>
                     <div style="display: flex; gap: 5px;">
-                        <button class="btn action-btn" onclick="openDetails(${task.id})">Details</button>
-                        <button class="btn action-btn primary-btn" onclick="window.open('inspection.html?id=${task.id}', '_blank')">Check</button>
+                        <button type="button" class="btn action-btn" onclick="openDetails(${task.id}, this)">Details</button>
+                        <button type="button" class="btn action-btn primary-btn" onclick="window.open('inspection.html?id=${task.id}', '_blank')">Check</button>
                     </div>
                 </td>
             `;
+            const thumbCell = tr.querySelector(`#thumb-cell-${task.id}`);
+            if (thumbCell) {
+                populateThumbnailCell(thumbCell, task);
+            }
             tbody.appendChild(tr);
         });
         updateCheckboxListeners();
@@ -196,11 +284,13 @@ async function fetchTasks() {
                         }
                         if (mData.thumbnail_path && window.showThumbnails) {
                             const fixedPath = mData.thumbnail_path.replace('_gray.jpg', '_icon.jpg');
+                            const fullUrl = fixedPath.replace('_icon.jpg', '.jpg');
                             const tCell = document.getElementById(`thumb-cell-${task.id}`);
                             if (tCell && tCell.querySelector('.fallback-dash') && tCell.querySelector('.fallback-dash').style.display !== 'none') {
-                                tCell.innerHTML = `<img src="${fixedPath}" style="height: 30px; border-radius: 4px; cursor: pointer; background: #2a2a2a; object-fit: cover; width: 60px;" onclick="window.open('${fixedPath.replace('_icon.jpg', '.jpg')}', '_blank')" onerror="this.style.display='none'">`;
+                                tCell.textContent = '';
+                                tCell.appendChild(createThumbnailButton(fixedPath, fullUrl, task.task_id || `Task ${task.id}`));
                             }
-                        // Update the container_no on the task object in memory
+                        }
                         task.container_no = mData.container_no || '-';
                     }
                 } catch (e) {
@@ -218,7 +308,7 @@ async function fetchTasks() {
 
     } catch (error) {
         console.error('Failed to fetch tasks:', error);
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color: #ff3366;">Koneksi ke backend gagal. Pastikan server backend sedang berjalan.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color: var(--accent-orange); padding: 2rem;">Koneksi ke backend gagal. Pastikan server backend berjalan lalu klik Refresh.</td></tr>`;
     } finally {
         setTimeout(() => {
             refreshBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-8.21l-5.6 5.6"/></svg> Refresh`;
@@ -266,13 +356,15 @@ function sortTable(colKey) {
         currentSortDir = 'asc';
     }
     
-    // Update header icons
+    // Update header icons and aria-sort
     document.querySelectorAll('th.sortable').forEach(th => {
         th.classList.remove('sort-asc', 'sort-desc');
+        th.setAttribute('aria-sort', 'none');
     });
     const activeHeader = document.querySelector(`th[data-sort="${colKey}"]`);
     if (activeHeader) {
         activeHeader.classList.add(currentSortDir === 'asc' ? 'sort-asc' : 'sort-desc');
+        activeHeader.setAttribute('aria-sort', currentSortDir === 'asc' ? 'ascending' : 'descending');
     }
     
     // Get all data rows
@@ -313,9 +405,10 @@ function sortTable(colKey) {
 }
 
 // Attach click listeners to sortable headers
-document.querySelectorAll('th.sortable').forEach(th => {
-    th.addEventListener('click', () => {
-        sortTable(th.dataset.sort);
+document.querySelectorAll('th.sortable .sort-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const th = btn.closest('th.sortable');
+        if (th) sortTable(th.dataset.sort);
     });
 });
 
@@ -343,22 +436,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     setInterval(checkHealth, 30000);
 });
 
-// ===== DETAIL MODAL =====
+// Detail modal
 const modal = document.getElementById('detail-modal');
 const modalTitle = document.getElementById('modal-title');
 const modalBody = document.getElementById('modal-body');
+let lastFocusedBeforeModal = null;
 
 function closeModal() {
+    if (!modal) return;
     modal.style.display = 'none';
+    if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+        lastFocusedBeforeModal.focus();
+        lastFocusedBeforeModal = null;
+    }
 }
 
 modal?.addEventListener('click', (e) => {
     if (e.target === modal) closeModal();
 });
 
-// Close modal on Escape key
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeModal();
+    if (e.key === 'Escape' && modal && modal.style.display !== 'none') {
+        closeModal();
+    }
 });
 
 async function manualSubmitTask(taskId) {
@@ -707,17 +807,19 @@ document.getElementById('massOpenBtn')?.addEventListener('click', () => {
     if (massBtn) massBtn.style.display = 'none';
 });
 
-async function openDetails(objId) {
+async function openDetails(objId, triggerEl) {
+    lastFocusedBeforeModal = triggerEl || document.activeElement;
     modal.style.display = 'flex';
     modalTitle.textContent = 'Memuat Detail...';
-    modalBody.innerHTML = '<div class="spinner"></div><p style="text-align:center; color: var(--text-secondary);">Mengambil data dari server...</p>';
+    modalBody.innerHTML = '<div class="spinner"></div><p style="text-align:center; color: var(--ink-muted);">Mengambil data dari server...</p>';
+    document.getElementById('modal-close')?.focus();
     
     try {
         const response = await fetch(`${API_BASE}/api/tasks/${objId}/details`);
         const data = await response.json();
         
         if (data.error) {
-            modalBody.innerHTML = `<p style="color: #ff3366;">Error: ${data.error}</p>`;
+            modalBody.innerHTML = `<p style="color: var(--accent-orange);">Gagal memuat detail: ${data.error}</p>`;
             return;
         }
         
@@ -730,10 +832,9 @@ async function openDetails(objId) {
         
         let html = '';
         
-        // Section 1: Task Info
         html += `
         <div class="detail-section">
-            <h4>ðŸ“‹ Informasi Task</h4>
+            <h4>Informasi Task</h4>
             <div class="detail-grid">
                 <div class="detail-item">
                     <span class="label">Task ID</span>
@@ -753,26 +854,24 @@ async function openDetails(objId) {
                 </div>
                 <div class="detail-item">
                     <span class="label">Hasil (Result)</span>
-                    <span class="value">${props.result ? 'âœ… ' + props.result : 'â³ Belum ada'}</span>
+                    <span class="value">${props.result ? props.result : 'Belum ada'}</span>
                 </div>
             </div>
         </div>`;
         
-        // Section 2: Container (if linked)
         if (container) {
             html += `
             <div class="detail-section">
-                <h4>ðŸ“¦ Kontainer Terkait</h4>
-                <div class="container-badge">ðŸš› ${container.container_id}</div>
+                <h4>Kontainer Terkait</h4>
+                <div class="container-badge">${container.container_id}</div>
             </div>`;
         }
         
-        // Section 3: Manifest / EDI Data
         const manifest = data.manifest_data;
         if (manifest) {
             html += `
             <div class="detail-section">
-                <h4 style="color: var(--accent);">ðŸ“„ Data Manifest / EDI</h4>
+                <h4 style="color: var(--primary);">Data Manifest / EDI</h4>
                 <div class="detail-grid">
                     <div class="detail-item">
                         <span class="label">Container No</span>
@@ -798,12 +897,12 @@ async function openDetails(objId) {
             </div>`;
         }
 
-        // Section 4: IPS Inspection Data (if exists)
+
         const ips = data.ips_data;
         if (ips) {
             html += `
             <div class="detail-section">
-                <h4 style="color: var(--status-ready);">ðŸ” Hasil Inspeksi IPS</h4>
+                <h4 style="color: var(--accent-green);">Hasil Inspeksi IPS</h4>
                 <div class="detail-grid">
                     <div class="detail-item">
                         <span class="label">Waktu Scan X-Ray</span>
@@ -833,10 +932,9 @@ async function openDetails(objId) {
             </div>`;
         }
         
-        // Section 5: State Timeline
         html += `
         <div class="detail-section">
-            <h4>ðŸ”„ Riwayat Status (State Timeline)</h4>
+            <h4>Riwayat Status (State Timeline)</h4>
             <div class="state-timeline">`;
         
         states.forEach((s) => {
@@ -854,9 +952,9 @@ async function openDetails(objId) {
         });
         
         html += `</div></div>
-        <div style="margin-top: 20px; display: flex; justify-content: flex-end; border-top: 1px solid var(--border-color); padding-top: 15px;">
-            <button class="btn primary-btn" onclick="manualSubmitTask(${task.id})">
-                âœ… Auto-Submit "No Suspect"
+        <div style="margin-top: 20px; display: flex; justify-content: flex-end; border-top: 1px solid var(--hairline); padding-top: 15px;">
+            <button type="button" class="btn primary-btn" onclick="manualSubmitTask(${task.id})">
+                Auto-Submit "No Suspect"
             </button>
         </div>`;
         
@@ -864,7 +962,7 @@ async function openDetails(objId) {
         
     } catch (error) {
         console.error('Failed to fetch details:', error);
-        modalBody.innerHTML = '<p style="color: #ff3366;">Gagal mengambil detail. Pastikan backend berjalan.</p>';
+        modalBody.innerHTML = '<p style="color: var(--accent-orange);">Gagal mengambil detail. Pastikan backend berjalan lalu coba lagi.</p>';
     }
 }
 

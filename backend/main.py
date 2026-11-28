@@ -30,9 +30,62 @@ logger = logging.getLogger("IPS_Dashboard")
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# --- Load Configuration ---
+DEFAULT_CONFIG = {
+    "server": {
+        "host": "0.0.0.0",
+        "port": 8000
+    },
+    "database": {
+        "bpm_db_path": r"C:\Nuctech_Services\ServiceBPM\bpm.db",
+        "bpm_db_path_fallback": r"d:\Source Codes\Nuctech\Server PC\Nuctech_services\ServiceBPM\bpm.db",
+        "bpm_db_timeout": 30
+    },
+    "sql_server": {
+        "server": "192.111.111.80",
+        "database": "idr_rdb",
+        "username": "sa",
+        "password": "Nuctech_50",
+        "timeout": 5,
+        "login_timeout": 5
+    },
+    "soap": {
+        "bpm_url": "http://192.111.111.80:997",
+        "idr_url": "http://192.111.111.80:47361",
+        "timeout": 10,
+        "max_retries": 3,
+        "retry_delay": 1.0,
+        "max_concurrent": 3
+    },
+    "cache": {
+        "ttl_minutes": 30,
+        "max_retries": 3,
+        "retry_delay": 0.1
+    },
+    "mdst": {
+        "base_url": "http://192.111.111.80:6688"
+    },
+    "xraydash": {
+        "url": "http://192.111.111.42:3000/api/filtered",
+        "timeout": 120
+    }
+}
+
+def _deep_merge_config(defaults: dict, overrides: dict) -> dict:
+    merged = {}
+    for key, val in defaults.items():
+        if isinstance(val, dict) and isinstance(overrides.get(key), dict):
+            merged[key] = _deep_merge_config(val, overrides[key])
+        elif key in overrides:
+            merged[key] = overrides[key]
+        else:
+            merged[key] = val
+    for key, val in overrides.items():
+        if key not in merged:
+            merged[key] = val
+    return merged
+
 def load_config():
-    """Load configuration from config.json file."""
+    """Load configuration from config.json and merge with defaults."""
     config_paths = [
         Path(__file__).parent / "config.json",
         Path(os.path.dirname(sys.executable)) / "config.json" if getattr(sys, 'frozen', False) else None,
@@ -41,60 +94,30 @@ def load_config():
     for config_path in config_paths:
         if config_path and config_path.exists():
             try:
-                with open(config_path, 'r') as f:
-                    config = json.load(f)
+                with open(config_path, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("config.json root must be a JSON object")
                 logger.info(f"Loaded config from: {config_path}")
-                return config
+                return _deep_merge_config(DEFAULT_CONFIG, loaded)
             except Exception as e:
                 logger.error(f"Error loading config from {config_path}: {e}")
     
-    # Default config if file not found
     logger.warning("Config file not found, using default configuration")
-    return {
-        "database": {
-            "bpm_db_path": r"C:\Nuctech_Services\ServiceBPM\bpm.db",
-            "bpm_db_path_fallback": r"d:\Source Codes\Nuctech\Server PC\Nuctech_services\ServiceBPM\bpm.db",
-            "bpm_db_timeout": 30
-        },
-        "sql_server": {
-            "server": "192.111.111.80",
-            "database": "idr_rdb",
-            "username": "sa",
-            "password": "Nuctech_50",
-            "timeout": 5,
-            "login_timeout": 5
-        },
-        "soap": {
-            "bpm_url": "http://192.111.111.80:997",
-            "idr_url": "http://192.111.111.80:47361",
-            "timeout": 10,
-            "max_retries": 3,
-            "retry_delay": 1.0,
-            "max_concurrent": 3
-        },
-        "cache": {
-            "ttl_minutes": 30,
-            "max_retries": 3,
-            "retry_delay": 0.1
-        },
-        "mdst": {
-            "base_url": "http://192.111.111.80:6688"
-        },
-        "xraydash": {
-            "url": "http://192.111.111.42:3000/api/filtered",
-            "timeout": 120
-        }
-    }
+    return _deep_merge_config(DEFAULT_CONFIG, {})
 
 CONFIG = load_config()
 
-# Server configuration. Keep the defaults so older configuration files remain usable.
 SERVER_CONFIG = CONFIG.get("server", {})
 SERVER_HOST = SERVER_CONFIG.get("host", "0.0.0.0")
 SERVER_PORT = SERVER_CONFIG.get("port", 8000)
 
-if not isinstance(SERVER_PORT, int) or not 1 <= SERVER_PORT <= 65535:
+if not isinstance(SERVER_PORT, int) or isinstance(SERVER_PORT, bool) or not 1 <= SERVER_PORT <= 65535:
     raise ValueError("config.json: server.port must be an integer between 1 and 65535")
+
+CACHE_TTL_MINUTES = CONFIG["cache"]["ttl_minutes"]
+if not isinstance(CACHE_TTL_MINUTES, int) or isinstance(CACHE_TTL_MINUTES, bool) or CACHE_TTL_MINUTES < 1:
+    raise ValueError("config.json: cache.ttl_minutes must be a positive integer")
 
 app = FastAPI(title="Nuctech IPS Dashboard API")
 
@@ -165,43 +188,6 @@ def get_container_from_idr_db(container_picno: str):
                 time.sleep(0.5 * (attempt + 1))
                 continue
             return {"container_no": None, "thumbnail_path": None}
-    
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            conn = pymssql.connect(
-                server=IDR_SQL_SERVER,
-                user=IDR_SQL_USER,
-                password=IDR_SQL_PASS,
-                database=IDR_SQL_DB,
-                timeout=CONFIG["sql_server"]["timeout"],
-                login_timeout=CONFIG["sql_server"]["login_timeout"]
-            )
-            cursor = conn.cursor(as_dict=True)
-            # Query: find the XML info for this PICNO/UNITID
-            cursor.execute("""
-                SELECT TOP 1 s.TYPEVALUE
-                FROM IDR_CHECK_UNIT cu
-                JOIN IDR_CHECK_SIIG cs ON cs.CHECKUNITID = cu.ID
-                JOIN IDR_SIIG s ON s.ID = cs.SIIGID
-                WHERE cu.UNITID = %s AND s.TYPE = 'inputinfo'
-                ORDER BY cu.CHECKINTIME DESC
-            """, (container_picno,))
-            row = cursor.fetchone()
-            conn.close()
-            
-            if row and row.get("TYPEVALUE"):
-                xml_str = row["TYPEVALUE"]
-                match = re.search(r'<container_no>([^<]*)</container_no>', xml_str)
-                if match and match.group(1).strip():
-                    return match.group(1).strip()
-            return None
-        except Exception as e:
-            logger.warning(f"IDR SQL Server query error (attempt {attempt + 1}/{max_retries}): {e}")
-            if attempt < max_retries - 1:
-                time.sleep(0.5 * (attempt + 1))  # Exponential backoff
-                continue
-            return None
 
 def get_db_connection():
     if not os.path.exists(DB_PATH):
@@ -302,12 +288,22 @@ def fingerprint_text(txt: str) -> str:
     """Fingerprint isi Siinfo untuk compare-and-swap."""
     return hashlib.sha1(txt.encode("utf-8", errors="replace")).hexdigest()
 
-# --- SOAP Helpers ---
-# --- SOAP Session & Caching Helpers ---
-soap_session = requests.Session()
+# In-memory submit lock to prevent concurrent double-submits on the same container
+_submit_lock = threading.Lock()
+_active_submits = set()
 
-# Rate limiting: max 3 concurrent SOAP calls to prevent overloading Nuctech services
-soap_semaphore = threading.Semaphore(3)
+def acquire_submit_slot(container_picno: str) -> None:
+    with _submit_lock:
+        if container_picno in _active_submits:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Task {container_picno} sedang diproses oleh permintaan submit lain."
+            )
+        _active_submits.add(container_picno)
+
+def release_submit_slot(container_picno: str) -> None:
+    with _submit_lock:
+        _active_submits.discard(container_picno)
 
 def get_cache_db_path():
     if getattr(sys, 'frozen', False):
@@ -352,7 +348,10 @@ def get_cached_container_no(obj_id: int):
         try:
             with _cache_lock:
                 cursor = _get_cache_conn().cursor()
-                cursor.execute(f"SELECT container_no, thumbnail_path FROM container_cache WHERE obj_id = ? AND fetched_at >= datetime('now', '-{CONFIG['cache']['ttl_minutes']} minutes')", (obj_id,))
+                cursor.execute(
+                    f"SELECT container_no, thumbnail_path FROM container_cache WHERE obj_id = ? AND fetched_at >= datetime('now', '-{CACHE_TTL_MINUTES} minutes')",
+                    (obj_id,)
+                )
                 row = cursor.fetchone()
                 if row:
                     return {"container_no": row[0], "thumbnail_path": row[1]}
@@ -388,45 +387,50 @@ def set_cached_container_no(obj_id: int, container_no: str, thumbnail_path: str 
                     continue
             logger.error(f"Error writing cache: {e}")
 
-# --- SOAP Helpers ---
-# --- SOAP Session & Caching Helpers ---
 soap_session = requests.Session()
-
-# Rate limiting: max 3 concurrent SOAP calls to prevent overloading Nuctech services
 soap_semaphore = threading.Semaphore(CONFIG["soap"]["max_concurrent"])
 
-# Circuit breaker for SOAP calls
 class CircuitBreaker:
     def __init__(self, failure_threshold=5, recovery_timeout=60):
         self.failure_threshold = failure_threshold
         self.recovery_timeout = recovery_timeout
         self.failure_count = 0
         self.last_failure_time = None
-        self.state = "closed"  # closed = normal, open = blocked, half_open = testing
+        self.state = "closed"
+        self._lock = threading.Lock()
+        self._probe_in_flight = False
         
     def record_failure(self):
-        self.failure_count += 1
-        self.last_failure_time = time.time()
-        if self.failure_count >= self.failure_threshold:
-            self.state = "open"
-            logger.warning(f"Circuit breaker opened after {self.failure_count} failures")
+        with self._lock:
+            self.failure_count += 1
+            self.last_failure_time = time.time()
+            self._probe_in_flight = False
+            if self.failure_count >= self.failure_threshold:
+                self.state = "open"
+                logger.warning(f"Circuit breaker opened after {self.failure_count} failures")
             
     def record_success(self):
-        self.failure_count = 0
-        self.state = "closed"
+        with self._lock:
+            self.failure_count = 0
+            self.state = "closed"
+            self._probe_in_flight = False
         
     def can_execute(self):
-        if self.state == "closed":
-            return True
-        if self.state == "open":
-            if time.time() - self.last_failure_time > self.recovery_timeout:
-                self.state = "half_open"
-                logger.info("Circuit breaker half-open, testing connection")
+        with self._lock:
+            if self.state == "closed":
+                return True
+            if self.state == "open":
+                if time.time() - self.last_failure_time > self.recovery_timeout:
+                    self.state = "half_open"
+                    self._probe_in_flight = True
+                    logger.info("Circuit breaker half-open, testing connection")
+                    return True
+                return False
+            if not self._probe_in_flight:
+                self._probe_in_flight = True
                 return True
             return False
-        return True  # half_open: allow one request
 
-# Create circuit breakers for each SOAP endpoint
 bpm_circuit_breaker = CircuitBreaker(failure_threshold=5, recovery_timeout=60)
 idr_circuit_breaker = CircuitBreaker(failure_threshold=5, recovery_timeout=60)
 
@@ -438,8 +442,7 @@ def send_soap(url, payload, timeout=None):
     max_retries = CONFIG["soap"]["max_retries"]
     retry_delay = CONFIG["soap"]["retry_delay"]
     
-    # Select circuit breaker based on URL
-    circuit_breaker = bpm_circuit_breaker if "997" in url else idr_circuit_breaker
+    circuit_breaker = bpm_circuit_breaker if url == BPM_API_URL else idr_circuit_breaker
     
     # Check circuit breaker
     if not circuit_breaker.can_execute():
@@ -629,7 +632,8 @@ def health_check():
         conn.close()
         status["bpm_db"] = f"ok (objects: {result[0]})"
     except Exception as e:
-        status["bpm_db"] = f"error: {str(e)[:100]}"
+        logger.warning(f"Health check bpm_db failed: {e}")
+        status["bpm_db"] = "error: unavailable"
     
     # Check SQL Server
     try:
@@ -644,7 +648,8 @@ def health_check():
         conn.close()
         status["sql_server"] = "ok"
     except Exception as e:
-        status["sql_server"] = f"error: {str(e)[:100]}"
+        logger.warning(f"Health check sql_server failed: {e}")
+        status["sql_server"] = "error: unavailable"
     
     # Check cache database
     try:
@@ -654,7 +659,8 @@ def health_check():
             result = cursor.fetchone()
             status["cache_db"] = f"ok (entries: {result[0]})"
     except Exception as e:
-        status["cache_db"] = f"error: {str(e)[:100]}"
+        logger.warning(f"Health check cache_db failed: {e}")
+        status["cache_db"] = "error: unavailable"
     
     # Determine overall status
     status["overall"] = "healthy" if all(v.startswith("ok") for k, v in status.items() if k not in ["overall", "circuit_breakers"]) else "degraded"
@@ -868,12 +874,8 @@ def get_task_manifest(obj_id: int):
             return {"container_no": "-", "thumbnail_path": thumbnail_path}
         
     except Exception as e:
-        print(f"Manifest endpoint error: {e}")
+        logger.error(f"Manifest endpoint error: {e}")
         return {"container_no": "-", "thumbnail_path": None}
-        
-    except Exception as e:
-        print(f"Manifest endpoint error: {e}")
-        return {"container_no": "-"}
     finally:
         if conn:
             conn.close()
@@ -904,6 +906,7 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
          penyimpanan DITOLAK dan pengguna diminta memuat ulang.
     """
     conn = None
+    locked_picno = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -929,7 +932,8 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
         if not container_picno:
             raise HTTPException(status_code=400, detail="No container PICNO linked to this task.")
 
-        # [#3] Precondition guard
+        acquire_submit_slot(container_picno)
+        locked_picno = container_picno
         assert_submit_allowed(container_picno)
 
         steps = {}
@@ -956,17 +960,19 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
         baseline_fp = fingerprint_text(siinfo_content)
         steps["get_siinfo"] = "ok"
 
-        # 3. Modifikasi field (container_no & g_v_no) pada salinan Siinfo
+        # Update container_no and g_v_no on the copied Siinfo XML
         siinfo_un = html.unescape(siinfo_content)
 
-        safe_container_no = data.container_no.replace('\\', '\\\\')
+        escaped_container_no = html.escape(data.container_no)
+        safe_container_no = escaped_container_no.replace('\\', '\\\\')
         siinfo_un = re.sub(r'<container_no>.*?</container_no>', f'<container_no>{safe_container_no}</container_no>', siinfo_un, count=1)
 
-        safe_front_vehicle = data.front_vehicle.replace('\\', '\\\\')
+        escaped_front_vehicle = html.escape(data.front_vehicle)
+        safe_front_vehicle = escaped_front_vehicle.replace('\\', '\\\\')
         if '<g_v_no>' in siinfo_un:
             siinfo_un = re.sub(r'<g_v_no>.*?</g_v_no>', f'<g_v_no>{safe_front_vehicle}</g_v_no>', siinfo_un, count=1)
         else:
-            siinfo_un = siinfo_un.replace('</container>', f'<g_v_no>{data.front_vehicle}</g_v_no></container>')
+            siinfo_un = siinfo_un.replace('</container>', f'<g_v_no>{escaped_front_vehicle}</g_v_no></container>')
 
         def encode_typevalue(match):
             inner = match.group(1)
@@ -997,26 +1003,24 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
             raise HTTPException(status_code=502, detail="SetSiinfo gagal di IDR. Data TIDAK disimpan.")
         steps["set_siinfo"] = "ok"
 
-        # 5. Alur conclusion
         conclusion = data.conclusion if data.conclusion else "No Suspect"
+        conclusion_escaped = html.escape(conclusion)
 
-        # 5a. setProperty check_result (BPM)
         req_prop1 = f"""<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:H986BPM="http://www.nuctech.com/BPMServer/">
 <SOAP-ENV:Body SOAP-ENV:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-<H986BPM:setProperty><model>container</model><id>{container_picno}</id><name>check_result</name><value>{conclusion}</value></H986BPM:setProperty>
+<H986BPM:setProperty><model>container</model><id>{container_picno}</id><name>check_result</name><value>{conclusion_escaped}</value></H986BPM:setProperty>
 </SOAP-ENV:Body></SOAP-ENV:Envelope>"""
         res_prop1 = send_soap(BPM_API_URL, req_prop1)
         if soap_has_fault(res_prop1):
             raise HTTPException(status_code=502, detail="BPM setProperty check_result gagal. SetSiinfo sudah tersimpan.")
         steps["set_property"] = "ok"
 
-        # 5b. CommitConclusion (IDR)
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         contents_escaped = html.escape(data.contents) if data.contents else ""
         req_commit = f"""<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:Idr="urn:NuctechIdrService">
-<SOAP-ENV:Body><Idr:CommitConclusion><wstrCheckUnitId>{check_unit_id}</wstrCheckUnitId><conclusioninfo><m-strID></m-strID><m-strCHECKUNITID>{container_picno}</m-strCHECKUNITID><m-strOPERATORID>Ips1</m-strOPERATORID><m-strAPPID>check</m-strAPPID><m-strTYPE>{conclusion}</m-strTYPE><m-strCONTENT>&lt;CONTENT&gt;{contents_escaped}&lt;/CONTENT&gt;</m-strCONTENT><m-strOPERATIONTIME>{now_str}</m-strOPERATIONTIME></conclusioninfo></Idr:CommitConclusion></SOAP-ENV:Body></SOAP-ENV:Envelope>"""
+<SOAP-ENV:Body><Idr:CommitConclusion><wstrCheckUnitId>{check_unit_id}</wstrCheckUnitId><conclusioninfo><m-strID></m-strID><m-strCHECKUNITID>{container_picno}</m-strCHECKUNITID><m-strOPERATORID>Ips1</m-strOPERATORID><m-strAPPID>check</m-strAPPID><m-strTYPE>{conclusion_escaped}</m-strTYPE><m-strCONTENT>&lt;CONTENT&gt;{contents_escaped}&lt;/CONTENT&gt;</m-strCONTENT><m-strOPERATIONTIME>{now_str}</m-strOPERATIONTIME></conclusioninfo></Idr:CommitConclusion></SOAP-ENV:Body></SOAP-ENV:Envelope>"""
         res_commit = send_soap(IDR_API_URL, req_commit)
         if soap_has_fault(res_commit):
             raise HTTPException(status_code=502, detail="IDR CommitConclusion gagal. SetSiinfo sudah tersimpan.")
@@ -1041,6 +1045,8 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
         logger.exception(f"update_and_submit_task error for obj {obj_id}")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if locked_picno:
+            release_submit_slot(locked_picno)
         if conn:
             conn.close()
 
@@ -1049,6 +1055,7 @@ def update_and_submit_task(obj_id: int, data: InspectionData):
 def submit_task(obj_id: int):
     """Auto Submit a task as 'No Suspect' via Nuctech SOAP APIs."""
     conn = None
+    locked_picno = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -1073,7 +1080,8 @@ def submit_task(obj_id: int):
         if not container_picno:
             raise HTTPException(status_code=400, detail="No container linked to this task.")
 
-        # [#3] Precondition guard: tolak double-submit / submit saat check sedang berjalan
+        acquire_submit_slot(container_picno)
+        locked_picno = container_picno
         assert_submit_allowed(container_picno)
             
         # Get CheckUnitId
@@ -1149,6 +1157,8 @@ def submit_task(obj_id: int):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if locked_picno:
+            release_submit_slot(locked_picno)
         if conn:
             conn.close()
 @app.get("/api/xraydash/no-docs")
@@ -1213,6 +1223,12 @@ class CachedStaticFiles(StaticFiles):
         response.headers["Cache-Control"] = "public, max-age=3600"
         return response
 
+@app.get("/api/config")
+def get_public_config():
+    return {
+        "mdst_base_url": CONFIG.get("mdst", {}).get("base_url", "http://192.111.111.80:6688")
+    }
+
 if frontend_path and os.path.exists(frontend_path):
     app.mount("/dashboard", CachedStaticFiles(directory=frontend_path, html=True), name="frontend")
     
@@ -1236,41 +1252,3 @@ if __name__ == "__main__":
         sys.stderr = DummyStream()
 
     uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT, log_config=None)
-
-
-
-
-
-
-
-
-
-
-
-@app.get("/api/test_manifest/{obj_id}")
-def test_manifest(obj_id: int):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM Object WHERE id = ?", (obj_id,))
-    obj = cursor.fetchone()
-    conn.close()
-    if not obj: return {"error": "not found"}
-    container_picno = obj["_id"] if obj["model"].lower() == "container" else None
-    if not container_picno:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT o._id as container_id FROM Link l JOIN Object o ON l.objId2 = o.id WHERE l.objId1 = ? AND l.model2 = 'container'", (obj_id,))
-        linked = cursor.fetchone()
-        conn.close()
-        if linked: container_picno = linked["container_id"]
-    db_res = get_container_from_idr_db(container_picno)
-    return {"picno": container_picno, "res": db_res}
-
-
-
-@app.get("/api/config")
-def get_public_config():
-    return {
-        "mdst_base_url": CONFIG.get("mdst", {}).get("base_url", "http://192.111.111.80:6688")
-    }
-

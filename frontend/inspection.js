@@ -81,9 +81,12 @@ async function loadData() {
         }
 
         allImages.forEach((imgObj, idx) => {
-            const thumb = document.createElement('div');
+            const thumb = document.createElement('button');
+            thumb.type = 'button';
             thumb.className = `thumbnail ${idx === 0 ? 'active' : ''}`;
             thumb.style.backgroundImage = `url('${imgObj.url}')`;
+            thumb.setAttribute('aria-label', `View ${imgObj.type} image ${idx + 1}`);
+            thumb.setAttribute('aria-pressed', idx === 0 ? 'true' : 'false');
             thumb.innerHTML = `<span class="thumb-badge" style="background: ${imgObj.badgeColor}; color: #000;">${imgObj.type}</span>`;
             thumb.onclick = () => selectImage(idx, thumb);
             carousel.appendChild(thumb);
@@ -98,10 +101,15 @@ async function loadData() {
 }
 
 function selectImage(index, thumbElement) {
-    // Update active class
     const thumbnails = document.querySelectorAll('.thumbnail');
-    thumbnails.forEach(t => t.classList.remove('active'));
-    if(thumbElement) thumbElement.classList.add('active');
+    thumbnails.forEach(t => {
+        t.classList.remove('active');
+        t.setAttribute('aria-pressed', 'false');
+    });
+    if (thumbElement) {
+        thumbElement.classList.add('active');
+        thumbElement.setAttribute('aria-pressed', 'true');
+    }
 
     const imgObj = allImages[index];
     if(!imgObj) return;

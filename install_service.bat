@@ -25,6 +25,7 @@ set NSSM_PATH=%SCRIPT_DIR%nssm.exe
 set EXE_PATH=%SCRIPT_DIR%backend\dist\BPM_API_Server.exe
 set APP_DIR=%SCRIPT_DIR%backend\dist
 set CONFIG_SOURCE=%SCRIPT_DIR%backend\config.json
+set CONFIG_EXAMPLE=%SCRIPT_DIR%backend\config.example.json
 set CONFIG_DEST=%APP_DIR%\config.json
 
 echo.
@@ -76,9 +77,13 @@ if %errorLevel% neq 0 (
 echo [2/4] Mengatur working directory...
 "%NSSM_PATH%" set %SERVICE_NAME% AppDirectory "%APP_DIR%"
 
-:: Copy the default config for a new installation without overwriting a customized config.
+:: Copy config for a new installation without overwriting a customized config.
 if not exist "%CONFIG_DEST%" (
-    if exist "%CONFIG_SOURCE%" copy /Y "%CONFIG_SOURCE%" "%CONFIG_DEST%" >nul
+    if exist "%CONFIG_SOURCE%" (
+        copy /Y "%CONFIG_SOURCE%" "%CONFIG_DEST%" >nul
+    ) else if exist "%CONFIG_EXAMPLE%" (
+        copy /Y "%CONFIG_EXAMPLE%" "%CONFIG_DEST%" >nul
+    )
 )
 
 :: Configure service to start automatically

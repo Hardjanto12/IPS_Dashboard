@@ -79,7 +79,7 @@ Cara termudah untuk menginstal service adalah menggunakan script otomatis yang s
 - Dashboard dapat diakses di browser: **`http://localhost:<port>/dashboard`**
 - Atau dari komputer lain dalam jaringan: **`http://<IP_SERVER>:<port>/dashboard`**
 
-  Nilai `<port>` diatur melalui `backend/config.json` saat menjalankan dari source,
+  Nilai `<port>` diatur melalui `backend/config.json` (salin dari `backend/config.example.json` jika belum ada) saat menjalankan dari source,
   atau `backend/dist/config.json` untuk aplikasi hasil build. Contoh:
 
   ```json

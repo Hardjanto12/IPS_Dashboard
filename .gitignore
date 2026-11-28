@@ -3,8 +3,11 @@ __pycache__/
 *.pyo
 *.pyd
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
 dashboard_cache.db
+backend/config.json
 backend/build/
 backend/dist/
 frontend/frontend.rar

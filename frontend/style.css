@@ -12,20 +12,21 @@
     --surface: #ffffff;
     --hairline: #e6e6e6;
     
-    /* Text */
+    /* Text (WCAG AA verified >= 4.5:1) */
     --ink: #000000;
     --ink-secondary: #31302e;
     --ink-muted: #615d59;
-    --ink-faint: #a39e98;
+    --ink-faint: #615d59;
+    --control-border: #8a8682;
 
     /* Sticker Palette */
     --accent-sky: #62aef0;
     --accent-purple: #d6b6f6;
     --accent-pink: #ff64c8;
-    --accent-orange: #dd5b00;
+    --accent-orange: #b44700;
     --accent-teal: #2a9d99;
-    --accent-green: #1aae39;
-    --accent-red: #dd5b00; /* Reusing orange for warnings */
+    --accent-green: #127a27;
+    --accent-red: #b44700;
 
     /* Typography */
     --font-family: 'Inter', -apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
@@ -45,6 +46,80 @@ body {
     overflow-x: hidden;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+}
+
+a[href], button, summary, select, input[type="checkbox"], input[type="radio"], label[for] {
+    cursor: pointer;
+}
+
+button:disabled, select:disabled, input:disabled, textarea:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.health-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    border: 1px solid var(--control-border);
+    background: var(--surface);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+}
+
+.health-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background-color: var(--ink-muted);
+    flex-shrink: 0;
+}
+
+.thumb-btn {
+    background: transparent;
+    border: 1px solid var(--control-border);
+    border-radius: 4px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+}
+
+.thumb-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.thumb-img {
+    height: 30px;
+    width: 60px;
+    object-fit: cover;
+    display: block;
+    background: #2a2a2a;
+}
+
+.thumb-disabled-label {
+    font-size: 12px;
+    background: var(--canvas-soft);
+    padding: 4px 8px;
+    border-radius: 4px;
+    color: var(--ink-muted);
 }
 
 /* Dashboard Layout */
@@ -120,7 +195,7 @@ h1 {
     justify-content: center;
     gap: 8px;
     background: var(--surface);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--control-border);
     color: var(--ink);
     padding: 6px 14px;
     border-radius: 8px;
@@ -131,8 +206,17 @@ h1 {
     transition: background 0.1s ease;
 }
 
-.btn:hover {
+.btn:hover:not(:disabled) {
     background: var(--canvas-soft);
+}
+
+.btn:active:not(:disabled) {
+    transform: translateY(1px);
+}
+
+.btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
 }
 
 .btn.primary-btn {
@@ -144,20 +228,20 @@ h1 {
     font-weight: 500;
 }
 
-.btn.primary-btn:hover {
+.btn.primary-btn:hover:not(:disabled) {
     background: var(--primary-active);
 }
 
 .btn.warning-btn {
     background: var(--surface);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--control-border);
     color: var(--accent-orange);
     border-radius: 9999px;
     padding: 8px 16px;
     font-weight: 500;
 }
 
-.btn.warning-btn:hover {
+.btn.warning-btn:hover:not(:disabled) {
     background: var(--canvas-soft);
 }
 
@@ -171,18 +255,24 @@ h1 {
 /* Input & Select */
 .custom-select, input[type="text"] {
     background: var(--surface);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--control-border);
     color: var(--ink);
     padding: 6px 10px;
     border-radius: 4px;
     font-family: var(--font-family);
     font-size: 15px;
-    outline: none; /* Focus handled by :focus-visible */
     transition: border-color 0.2s;
 }
 
-.custom-select:focus-visible, input[type="text"]:focus-visible {
+.custom-select:focus-visible, input[type="text"]:focus-visible, input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
     border-color: var(--primary);
+}
+
+.switch input:focus-visible + .slider {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
 }
 
 .search-box {
@@ -258,29 +348,48 @@ th {
 }
 
 th.sortable {
-    cursor: pointer;
     user-select: none;
 }
 
-th.sortable:hover {
+.sort-btn {
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+}
+
+.sort-btn:hover {
     color: var(--ink-secondary);
 }
 
+.sort-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
 th.sortable .sort-icon::after {
-    content: 'â‡…';
-    opacity: 0.3;
-    font-size: 10px;
-    margin-left: 4px;
+    content: '\21C5';
+    opacity: 0.6;
+    font-size: 11px;
+    margin-left: 2px;
 }
 
 th.sortable.sort-asc .sort-icon::after {
-    content: 'â–²';
+    content: '\25B2';
     opacity: 1;
     color: var(--ink-secondary);
 }
 
 th.sortable.sort-desc .sort-icon::after {
-    content: 'â–¼';
+    content: '\25BC';
     opacity: 1;
     color: var(--ink-secondary);
 }
@@ -439,6 +548,37 @@ tr.highlight-no-doc td:last-child {
 }
 tr.highlight-no-doc:hover td:last-child {
     background-color: #fcece3 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spinner {
+        animation: none;
+    }
+    * {
+        transition: none !important;
+    }
+}
+
+@media (max-width: 768px) {
+    .dashboard-container {
+        padding: 16px;
+    }
+    .panel-header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 12px;
+    }
+    .controls, .search-box {
+        flex-wrap: wrap;
+        width: 100%;
+    }
+    .search-box input {
+        max-width: 100%;
+        min-height: 44px;
+    }
+    .btn, .custom-select {
+        min-height: 44px;
+    }
 }
 
 
