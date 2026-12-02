@@ -1,10 +1,12 @@
 ﻿import os
+import posixpath
 import sqlite3
 import json
 import re
 import requests
 import datetime
 import urllib3
+from urllib.parse import unquote, urlparse
 import html
 import hashlib
 import xml.etree.ElementTree as ET
@@ -68,6 +70,13 @@ DEFAULT_CONFIG = {
     "xraydash": {
         "url": "http://192.111.111.42:3000/api/filtered",
         "timeout": 120
+    },
+    "ocr_service": {
+        "enabled": True,
+        "url": "http://192.111.111.42:8081",
+        "timeout": 55,
+        "max_images": 6,
+        "early_exit": True
     }
 }
 
@@ -734,10 +743,26 @@ def health_check():
     except Exception as e:
         logger.warning(f"Health check cache_db failed: {e}")
         status["cache_db"] = "error: unavailable"
-    
-    # Determine overall status
-    status["overall"] = "healthy" if all(v.startswith("ok") for k, v in status.items() if k not in ["overall", "circuit_breakers"]) else "degraded"
-    
+
+    # Check optional OCR service without degrading core dashboard health
+    ocr_cfg = CONFIG.get("ocr_service", {})
+    if not ocr_cfg.get("enabled", True):
+        status["ocr_service"] = "disabled"
+    else:
+        ocr_base = str(ocr_cfg.get("url", "http://192.111.111.42:8081")).rstrip("/")
+        try:
+            ocr_res = requests.get(f"{ocr_base}/health", timeout=1.5)
+            status["ocr_service"] = "ok" if ocr_res.status_code == 200 else "unavailable"
+        except Exception:
+            status["ocr_service"] = "unavailable"
+
+    # Exclude circuit_breakers and optional ocr_service so offline OCR does not degrade overall status
+    status["overall"] = "healthy" if all(
+        v.startswith("ok")
+        for k, v in status.items()
+        if k not in ["overall", "circuit_breakers", "ocr_service"]
+    ) else "degraded"
+
     return status
 
 @app.post("/api/cache/clear")
@@ -953,7 +978,7 @@ def get_task_manifest(obj_id: int):
         if conn:
             conn.close()
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import json
 
 class InspectionData(BaseModel):
@@ -1268,6 +1293,286 @@ def get_xraydash_no_docs(date_range: str = None, module: str = "import"):
     except Exception as e:
         # If xraydashretriever is offline or error occurs, return empty list gracefully
         return {"missing_docs": [], "error": str(e)}
+
+
+_OCR_CHANNEL_BY_SUFFIX = {
+    "1": "front",
+    "2": "back",
+    "3": "left",
+    "4": "right",
+    "5": "extra1",
+    "6": "extra2",
+}
+_OCR_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+class OCRContainerRequest(BaseModel):
+    image_urls: list[str] = Field(default_factory=list)
+    active_image_url: Optional[str] = None
+
+
+def _effective_port(parsed) -> Optional[int]:
+    """Return explicit port or standard default port for http/https."""
+    if parsed.port is not None:
+        return parsed.port
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _get_allowed_mdst_origin() -> tuple[str, str, int]:
+    base_url = CONFIG.get("mdst", {}).get("base_url", "http://192.111.111.80:6688")
+    try:
+        parsed = urlparse(base_url)
+        port = _effective_port(parsed)
+    except ValueError:
+        raise HTTPException(status_code=500, detail="Konfigurasi MDST base_url tidak valid.")
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host or port is None:
+        raise HTTPException(status_code=500, detail="Konfigurasi MDST base_url tidak valid.")
+    return scheme, host, port
+
+
+def _validate_mdst_image_url(raw_url: str, allowed_scheme: str, allowed_host: str, allowed_port: int) -> str:
+    """Enforce strict MDST origin and block path traversal to prevent SSRF."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise HTTPException(status_code=400, detail="URL foto CCR tidak valid.")
+    url = raw_url.strip()
+    try:
+        parsed = urlparse(url)
+        port = _effective_port(parsed)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="URL foto CCR tidak valid.")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(status_code=400, detail="URL foto CCR tidak boleh mengandung kredensial.")
+
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != allowed_scheme or host != allowed_host or port != allowed_port:
+        raise HTTPException(status_code=400, detail="URL foto CCR harus berasal dari server MDST yang dikonfigurasi.")
+
+    raw_segments = parsed.path.replace("\\", "/").split("/")
+    decoded_segments = unquote(parsed.path).replace("\\", "/").split("/")
+    if ".." in raw_segments or ".." in decoded_segments:
+        raise HTTPException(status_code=400, detail="URL foto CCR mengandung path traversal yang tidak diizinkan.")
+
+    return url
+
+
+def _infer_ocr_channel(url: str) -> str:
+    """Infer OCR camera channel from MDST filename suffix -001..-006."""
+    filename = posixpath.basename(unquote(urlparse(url).path))
+    match = re.search(r"-00([1-6])\.", filename)
+    if not match:
+        return ""
+    return _OCR_CHANNEL_BY_SUFFIX.get(match.group(1), "")
+
+
+def _lookup_task_ccr_urls(obj_id: int) -> list[str]:
+    """Resolve CCR image URLs from bpm.db and IDR SOAP when caller omits image_urls."""
+    conn = None
+    container_picno = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, _id, model FROM Object WHERE id = ?", (obj_id,))
+        obj = cursor.fetchone()
+        if not obj:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if (obj["model"] or "").lower() == "container":
+            container_picno = obj["_id"]
+        else:
+            cursor.execute(
+                """
+                SELECT o._id as container_id
+                FROM Link l
+                JOIN Object o ON l.objId2 = o.id
+                WHERE l.objId1 = ? AND l.model2 = 'container'
+                """,
+                (obj_id,),
+            )
+            linked = cursor.fetchone()
+            if linked:
+                container_picno = linked["container_id"]
+    finally:
+        if conn:
+            conn.close()
+
+    if not container_picno:
+        return []
+    ips_data, _ = fetch_ips_realtime_data(container_picno)
+    return list(ips_data.get("ccr_images") or [])
+
+
+def _download_mdst_image(url: str, fallback_idx: int) -> Optional[tuple[str, bytes, str]]:
+    """Download one CCR image from MDST within the 10 MB per-file safety cap."""
+    try:
+        with requests.get(url, timeout=5, stream=True) as resp:
+            resp.raise_for_status()
+            cl_header = resp.headers.get("Content-Length")
+            if cl_header:
+                try:
+                    if int(cl_header) > _OCR_MAX_IMAGE_BYTES:
+                        logger.warning(f"Skipping oversized MDST image ({cl_header} bytes): {url}")
+                        return None
+                except ValueError:
+                    pass
+
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > _OCR_MAX_IMAGE_BYTES:
+                    logger.warning(f"Skipping MDST image exceeding 10MB cap: {url}")
+                    return None
+                chunks.append(chunk)
+
+            raw_bytes = b"".join(chunks)
+            if not raw_bytes:
+                return None
+
+            filename = posixpath.basename(unquote(urlparse(url).path)) or f"ccr_{fallback_idx}.jpg"
+            content_type = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip() or "image/jpeg"
+            return filename, raw_bytes, content_type
+    except (requests.RequestException, OSError) as e:
+        logger.warning(f"Failed to download MDST CCR image {url}: {e}")
+        return None
+
+
+def _url_at_index(urls: list[str], idx) -> Optional[str]:
+    if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(urls):
+        return urls[idx]
+    return None
+
+
+def _map_ocr_source_urls(payload: dict, downloaded_urls: list[str]) -> dict:
+    """Map upstream source indices back to MDST URLs for viewer navigation."""
+    payload["source_url"] = _url_at_index(downloaded_urls, payload.get("source_index"))
+    payload["source_url2"] = _url_at_index(downloaded_urls, payload.get("source_index2"))
+    alternatives = payload.get("alternatives")
+    if isinstance(alternatives, list):
+        for alt in alternatives:
+            if isinstance(alt, dict):
+                alt["source_url"] = _url_at_index(downloaded_urls, alt.get("source_index"))
+    return payload
+
+
+@app.post("/api/tasks/{obj_id}/ocr-container")
+def ocr_container_task(obj_id: int, data: Optional[OCRContainerRequest] = None):
+    """Proxy task CCR photos from MDST to the stateless OCR service."""
+    ocr_cfg = CONFIG.get("ocr_service", {})
+    if not ocr_cfg.get("enabled", True):
+        raise HTTPException(
+            status_code=503,
+            detail="Fitur Auto OCR sedang dinonaktifkan di konfigurasi.",
+        )
+
+    req = data or OCRContainerRequest()
+    urls = list(req.image_urls)
+    if not urls:
+        urls = _lookup_task_ccr_urls(obj_id)
+        if not urls:
+            raise HTTPException(status_code=404, detail="Task ini tidak memiliki foto CCR.")
+
+    allowed_scheme, allowed_host, allowed_port = _get_allowed_mdst_origin()
+    validated_urls = [
+        _validate_mdst_image_url(u, allowed_scheme, allowed_host, allowed_port)
+        for u in urls
+    ]
+
+    deduped_urls = list(dict.fromkeys(validated_urls))
+    try:
+        raw_max_images = int(ocr_cfg.get("max_images", 6))
+    except (TypeError, ValueError):
+        raw_max_images = 6
+    max_images = max(1, min(6, raw_max_images))
+    target_urls = deduped_urls[:max_images]
+
+    # Prioritize the viewer's active photo on single-container tasks so early-exit checks it first.
+    if len(target_urls) < 5 and req.active_image_url:
+        active_url = req.active_image_url.strip()
+        if active_url in target_urls:
+            target_urls.remove(active_url)
+            target_urls.insert(0, active_url)
+
+    downloaded_urls: list[str] = []
+    files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+    channels_payload: list[tuple[str, str]] = []
+    for idx, url in enumerate(target_urls):
+        downloaded = _download_mdst_image(url, idx)
+        if downloaded is None:
+            continue
+        filename, raw_bytes, content_type = downloaded
+        downloaded_urls.append(url)
+        files_payload.append(("files", (filename, raw_bytes, content_type)))
+        channels_payload.append(("channels", _infer_ocr_channel(url)))
+
+    if not downloaded_urls:
+        raise HTTPException(status_code=502, detail="Gagal mengunduh foto CCR dari MDST.")
+
+    ocr_base = str(ocr_cfg.get("url", "http://192.111.111.42:8081")).rstrip("/")
+    try:
+        ocr_timeout = float(ocr_cfg.get("timeout", 55))
+    except (TypeError, ValueError):
+        ocr_timeout = 55.0
+    early_exit = bool(ocr_cfg.get("early_exit", True))
+    time_budget_sec = max(10, ocr_timeout - 10)
+    form_data = channels_payload + [
+        ("early_exit", "true" if early_exit else "false"),
+        ("time_budget_sec", str(time_budget_sec)),
+    ]
+
+    try:
+        ocr_resp = requests.post(
+            f"{ocr_base}/ocr/container-images",
+            files=files_payload,
+            data=form_data,
+            timeout=ocr_timeout,
+        )
+    except requests.exceptions.ConnectionError:
+        raise HTTPException(
+            status_code=503,
+            detail="Layanan Auto OCR tidak dapat dijangkau. Periksa service di IPS PC atau isi nomor kontainer secara manual.",
+        )
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Proses Auto OCR melebihi batas waktu. Silakan coba lagi atau isi manual.",
+        )
+    except requests.exceptions.RequestException as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gagal menghubungi layanan Auto OCR: {e}",
+        )
+
+    if ocr_resp.status_code >= 400:
+        detail = f"Layanan Auto OCR mengembalikan status {ocr_resp.status_code}."
+        try:
+            err_json = ocr_resp.json()
+            if isinstance(err_json, dict) and err_json.get("detail"):
+                detail = str(err_json["detail"])
+        except ValueError:
+            if ocr_resp.text:
+                detail = ocr_resp.text[:200]
+        status_out = ocr_resp.status_code if ocr_resp.status_code < 500 or ocr_resp.status_code in (503, 504) else 502
+        raise HTTPException(status_code=status_out, detail=detail)
+
+    try:
+        result = ocr_resp.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Respons layanan Auto OCR bukan JSON yang valid.")
+
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="Format respons layanan Auto OCR tidak sesuai.")
+
+    return _map_ocr_source_urls(result, downloaded_urls)
 
 # --- Serve Frontend (Dashboard) ---
 if getattr(sys, 'frozen', False):

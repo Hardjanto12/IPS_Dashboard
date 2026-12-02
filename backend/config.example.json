@@ -35,5 +35,12 @@
     "xraydash": {
         "url": "http://192.111.111.42:3000/api/filtered",
         "timeout": 120
+    },
+    "ocr_service": {
+        "enabled": true,
+        "url": "http://192.111.111.42:8081",
+        "timeout": 55,
+        "max_images": 6,
+        "early_exit": true
     }
 }
